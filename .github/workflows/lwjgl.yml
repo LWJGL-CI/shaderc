@@ -1,0 +1,233 @@
+name: LWJGL Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  S3_PARAMS: --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  SHADERC_PARAMS: -DSHADERC_SKIP_INSTALL=ON -DSHADERC_SKIP_TESTS=ON
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    container: ${{ matrix.CONTAINER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: ubuntu-latest
+            # Build against glibc 2.28 with GCC 15.
+            CONTAINER: almalinux:8@sha256:4a87d2615a770506e204c27d6248ac97f4df67f4e41e2e9c47c81f0ed0be98cb
+            CPU_FLAGS: -march=x86-64-v2
+          - ARCH: arm64
+            RUNNER: ubuntu-24.04-arm
+          - ARCH: ppc64le
+            RUNNER: ubuntu-24.04
+            CROSS_ARCH: ppc64el
+            TRIPLET: powerpc64le-linux-gnu
+            CPU_FLAGS: -mcpu=powerpc64le
+          - ARCH: riscv64
+            LDFLAGS: -pthread
+            RUNNER: ubuntu-24.04
+            CROSS_ARCH: riscv64
+            TRIPLET: riscv64-linux-gnu
+            CPU_FLAGS: -march=rv64g
+    env:
+      TRIPLET: ${{ matrix.TRIPLET }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies and activate GCC 15
+        if: matrix.ARCH == 'x64'
+        run: |
+          dnf -y install git epel-release dnf-plugins-core
+          dnf config-manager --set-enabled powertools
+          dnf -y install gcc-toolset-15-gcc gcc-toolset-15-gcc-c++ make cmake python3.11 awscli
+          ln -s /usr/bin/python3.11 /usr/local/bin/python3
+          source /opt/rh/gcc-toolset-15/enable
+          test "$(gcc -dumpversion)" = 15
+          echo /opt/rh/gcc-toolset-15/root/usr/bin >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install GCC 14
+        if: matrix.ARCH != 'x64'
+        run: |
+          sudo apt-get update
+          if [[ -n "$TRIPLET" ]]; then
+            sudo apt-get -yq install cmake "gcc-14-$TRIPLET" "g++-14-$TRIPLET" libc6-dev-${{ matrix.CROSS_ARCH }}-cross
+          else
+            sudo apt-get -yq install cmake gcc-14 g++-14
+          fi
+      - name: Install shaderc dependencies
+        run: python3 utils/git-sync-deps
+      - name: Configure build
+        env:
+          CFLAGS: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+          LDFLAGS: ${{ matrix.LDFLAGS }}
+        run: |
+          target=()
+          if [[ -n "$TRIPLET" ]]; then
+            export CC="$TRIPLET-gcc-14" CXX="$TRIPLET-g++-14"
+            export PKG_CONFIG_LIBDIR="/usr/lib/$TRIPLET/pkgconfig:/usr/share/pkgconfig"
+            target=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.ARCH }})
+          elif [[ "${{ matrix.ARCH }}" == arm64 ]]; then
+            export CC=gcc-14 CXX=g++-14
+          else
+            export CC=gcc CXX=g++
+          fi
+          cmake -B build $SHADERC_PARAMS -DCMAKE_BUILD_TYPE=Release "${target[@]}"
+      - name: Build
+        run: |
+          cmake --build build
+          "${TRIPLET:+$TRIPLET-}strip" build/libshaderc/libshaderc_shared.so
+      - name: Check glibc 2.28 compatibility
+        if: matrix.ARCH == 'x64'
+        run: |
+          lib=build/libshaderc/libshaderc_shared.so
+          version=$(readelf -W --version-info "$lib" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "$lib requires $version (maximum GLIBC_2.28)"
+          printf '%s\n' "$version" GLIBC_2.28 | sort -VC
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libshaderc.so.git
+      - name: Upload artifacts
+        env: &aws
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws s3 cp build/libshaderc/libshaderc_shared.so s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/libshaderc.so ${{ env.S3_PARAMS }}
+          aws s3 cp libshaderc.so.git s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  freebsd:
+    name: FreeBSD x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Start VM
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: '14.4'
+          memory: 4G
+          environment_variables: SHADERC_PARAMS
+      - name: Install build dependencies
+        shell: cpa.sh {0}
+        run: |
+          sudo pkg install -y git cmake gmake python3
+          python3 utils/git-sync-deps
+      - name: Configure build
+        shell: cpa.sh {0}
+        run: cmake -B build $SHADERC_PARAMS -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-march=x86-64-v2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" -DCMAKE_CXX_FLAGS="-march=x86-64-v2"
+      - name: Build
+        shell: cpa.sh {0}
+        run: |
+          cmake --build build
+          strip build/libshaderc/libshaderc_shared.so
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libshaderc.so.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libshaderc/libshaderc_shared.so s3://lwjgl-build/nightly/freebsd/x64/libshaderc.so ${{ env.S3_PARAMS }}
+          aws s3 cp libshaderc.so.git s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+
+  macos:
+    name: macOS ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: macos-26-intel
+            PLATFORM: x86_64
+            CPU_FLAGS: -march=x86-64-v3
+          - ARCH: arm64
+            RUNNER: lwjgl-macos-26-arm64
+            PLATFORM: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install dependencies
+        run: python3 utils/git-sync-deps
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          cmake -B build $SHADERC_PARAMS -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DCMAKE_OSX_ARCHITECTURES=${{ matrix.PLATFORM }}
+      - name: Build
+        run: |
+          cmake --build build
+          strip -u -r build/libshaderc/libshaderc_shared.dylib
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libshaderc.dylib.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libshaderc/libshaderc_shared.dylib s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/libshaderc.dylib ${{ env.S3_PARAMS }}
+          aws s3 cp libshaderc.dylib.git s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  windows:
+    name: Windows ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: windows-2025
+            PLATFORM: x64
+            CPU_FLAGS: /arch:SSE4.2
+          - ARCH: arm64
+            RUNNER: windows-11-arm
+            PLATFORM: ARM64
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install dependencies
+        run: python utils/git-sync-deps
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: cmake -B build -G "Visual Studio 18 2026" -A ${{ matrix.PLATFORM }} %SHADERC_PARAMS%
+      - name: Build
+        run: cmake --build build --parallel --config Release
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%%H HEAD~2..HEAD~1 > shaderc.dll.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build\libshaderc\Release\shaderc_shared.dll s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/shaderc.dll ${{ env.S3_PARAMS }} || exit /b 1
+          aws s3 cp shaderc.dll.git s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
